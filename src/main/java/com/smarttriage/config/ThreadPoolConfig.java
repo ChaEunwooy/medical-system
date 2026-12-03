@@ -9,7 +9,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadPoolExecutor;
 
 /**
- * 异步任务线程池配置（用于知识库切片向量化等耗时任务）。
+ * 异步任务线程池配置（知识库向量化与 AI 导诊 SSE 推理隔离）。
  */
 @Configuration
 public class ThreadPoolConfig {
@@ -30,6 +30,18 @@ public class ThreadPoolConfig {
         executor.setMaxPoolSize(maxSize);
         executor.setQueueCapacity(queueCapacity);
         executor.setThreadNamePrefix("smart-triage-kb-");
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+        executor.initialize();
+        return executor;
+    }
+
+    @Bean("triageChatExecutor")
+    public Executor triageChatExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(Math.max(coreSize, 4));
+        executor.setMaxPoolSize(Math.max(maxSize * 2, 16));
+        executor.setQueueCapacity(queueCapacity);
+        executor.setThreadNamePrefix("smart-triage-chat-");
         executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
         executor.initialize();
         return executor;

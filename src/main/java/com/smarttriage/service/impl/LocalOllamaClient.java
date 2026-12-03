@@ -33,7 +33,7 @@ import java.util.stream.Collectors;
 public class LocalOllamaClient {
 
     private static final Pattern RX_FORBIDDEN_ADVICE = Pattern.compile(
-            "(阿莫西林|头孢|布洛芬|左氧氟沙星|奥美拉唑|每日[一二三四1234]次|每次[一二三两123][粒片袋支]|毫克|\\dmg\\b|确诊为|您患了)"
+            "((?<!请勿自行服用)(?<!不要自行服用)(?<!切勿自行服用)(阿莫西林|头孢|布洛芬|对乙酰氨基酚|左氧氟沙星|诺氟沙星|奥美拉唑|甲硝唑|氯雷他定)|每日[一二三四1234]次|每次[一二三两123][粒片袋支]|毫克|\\dmg\\b|确诊为|您患了)"
     );
 
     private final ObjectMapper objectMapper;
@@ -65,6 +65,15 @@ public class LocalOllamaClient {
 
     @Value("${smart-triage.cloud-ai.timeout-seconds:15}")
     private int cloudTimeoutSeconds;
+
+    @Value("${spring.ai.openai.base-url:}")
+    private String openaiFallbackBaseUrl;
+
+    @Value("${spring.ai.openai.api-key:}")
+    private String openaiFallbackApiKey;
+
+    @Value("${spring.ai.openai.chat.options.model:}")
+    private String openaiFallbackModel;
 
     private String skillPrompt = "";
 
@@ -239,9 +248,39 @@ public class LocalOllamaClient {
                 """.formatted(coreSkill, deptNamesOnly, candidateHint, customKbContext, round);
     }
 
+    private String effectiveCloudApiKey() {
+        if (StringUtils.hasText(cloudApiKey) && !cloudApiKey.contains("placeholder") && !cloudApiKey.contains("请替换")) {
+            return cloudApiKey.trim();
+        }
+        if (StringUtils.hasText(openaiFallbackApiKey) && !openaiFallbackApiKey.contains("placeholder") && !openaiFallbackApiKey.contains("请替换")) {
+            return openaiFallbackApiKey.trim();
+        }
+        return "";
+    }
+
+    private String effectiveCloudBaseUrl() {
+        if (StringUtils.hasText(cloudApiKey) && StringUtils.hasText(cloudBaseUrl)) {
+            return cloudBaseUrl.trim();
+        }
+        if (StringUtils.hasText(openaiFallbackBaseUrl)) {
+            return openaiFallbackBaseUrl.trim();
+        }
+        return cloudBaseUrl;
+    }
+
+    private String effectiveCloudModel() {
+        if (StringUtils.hasText(cloudApiKey) && StringUtils.hasText(cloudModel)) {
+            return cloudModel.trim();
+        }
+        if (StringUtils.hasText(openaiFallbackModel)) {
+            return openaiFallbackModel.trim();
+        }
+        return cloudModel;
+    }
+
     private JsonNode callOllamaJson(List<Map<String, Object>> messages) throws Exception {
-        // 1. 优先调用云端免费大模型（如智谱 glm-4-flash，零本地显存/磁盘占用，响应快）
-        if (cloudEnabled && StringUtils.hasText(cloudApiKey)) {
+        // 1. 优先调用云端 OpenAI 兼容大模型（兼容 smart-triage.cloud-ai.* 与 spring.ai.openai.* 两套配置）
+        if (cloudEnabled && StringUtils.hasText(effectiveCloudApiKey())) {
             JsonNode cloudRes = callCloudOpenAiJson(messages);
             if (cloudRes != null) {
                 return cloudRes;
@@ -281,26 +320,32 @@ public class LocalOllamaClient {
     }
 
     private JsonNode callCloudOpenAiJson(List<Map<String, Object>> messages) {
+        String activeModel = effectiveCloudModel();
+        String activeBaseUrl = effectiveCloudBaseUrl().replaceAll("/+$", "");
+        String activeKey = effectiveCloudApiKey();
         try {
             Map<String, Object> payload = Map.of(
-                    "model", cloudModel,
+                    "model", activeModel,
                     "stream", false,
                     "temperature", 0.2,
                     "max_tokens", 300,
                     "response_format", Map.of("type", "json_object"),
                     "messages", messages
             );
+            String endpoint = activeBaseUrl.endsWith("/chat/completions")
+                    ? activeBaseUrl
+                    : activeBaseUrl + "/chat/completions";
             HttpRequest req = HttpRequest.newBuilder()
-                    .uri(URI.create(cloudBaseUrl + "/chat/completions"))
+                    .uri(URI.create(endpoint))
                     .timeout(Duration.ofSeconds(cloudTimeoutSeconds))
-                    .header("Authorization", "Bearer " + cloudApiKey.trim())
+                    .header("Authorization", "Bearer " + activeKey)
                     .header("Content-Type", "application/json; charset=UTF-8")
                     .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(payload)))
                     .build();
 
             HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
             if (resp.statusCode() != 200) {
-                log.warn("云端模型 {} 返回状态码 {}: {}", cloudModel, resp.statusCode(), resp.body());
+                log.warn("云端模型 {} 返回状态码 {}: {}", activeModel, resp.statusCode(), resp.body());
                 return null;
             }
             JsonNode root = objectMapper.readTree(resp.body());
@@ -314,7 +359,7 @@ public class LocalOllamaClient {
             }
             return objectMapper.readTree(content);
         } catch (Exception e) {
-            log.warn("云端模型 {} 调用失败，将自动降级: {}", cloudModel, e.getMessage());
+            log.warn("云端模型 {} 调用失败，将自动降级: {}", activeModel, e.getMessage());
             return null;
         }
     }

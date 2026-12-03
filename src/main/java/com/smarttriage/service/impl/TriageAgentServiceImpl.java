@@ -2,7 +2,11 @@ package com.smarttriage.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.smarttriage.common.BizException;
+import com.smarttriage.common.ErrorCode;
 import com.smarttriage.dto.TriageChatRequest;
+import org.springframework.beans.factory.annotation.Qualifier;
+import java.util.concurrent.Executor;
 import com.smarttriage.entity.AppointmentOrder;
 import com.smarttriage.entity.ChatMessage;
 import com.smarttriage.entity.Department;
@@ -16,7 +20,6 @@ import com.smarttriage.mapper.DoctorMapper;
 import com.smarttriage.service.MedicalRecordService;
 import com.smarttriage.service.ScheduleService;
 import com.smarttriage.service.TriageAgentService;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Async;
@@ -39,7 +42,6 @@ import java.util.stream.Collectors;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class TriageAgentServiceImpl implements TriageAgentService {
 
     public static final String EMERGENCY_ALERT_LIST = "triage:emergency:alerts";
@@ -56,6 +58,32 @@ public class TriageAgentServiceImpl implements TriageAgentService {
     private final AppointmentOrderMapper orderMapper;
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
+    private final Executor triageChatExecutor;
+
+    public TriageAgentServiceImpl(
+            TriageKnowledgeEngine knowledgeEngine,
+            LocalOllamaClient localOllamaClient,
+            ChatMessageMapper chatMessageMapper,
+            ScheduleService scheduleService,
+            DoctorMapper doctorMapper,
+            DepartmentMapper departmentMapper,
+            MedicalRecordService medicalRecordService,
+            AppointmentOrderMapper orderMapper,
+            StringRedisTemplate redisTemplate,
+            ObjectMapper objectMapper,
+            @Qualifier("triageChatExecutor") Executor triageChatExecutor) {
+        this.knowledgeEngine = knowledgeEngine;
+        this.localOllamaClient = localOllamaClient;
+        this.chatMessageMapper = chatMessageMapper;
+        this.scheduleService = scheduleService;
+        this.doctorMapper = doctorMapper;
+        this.departmentMapper = departmentMapper;
+        this.medicalRecordService = medicalRecordService;
+        this.orderMapper = orderMapper;
+        this.redisTemplate = redisTemplate;
+        this.objectMapper = objectMapper;
+        this.triageChatExecutor = triageChatExecutor;
+    }
 
     @Override
     public SseEmitter chat(Long userId, TriageChatRequest request) {
@@ -65,13 +93,14 @@ public class TriageAgentServiceImpl implements TriageAgentService {
 
         saveMessage(sessionId, userId, "USER", userText, null);
         // 清理上一轮残留的推荐/追问状态，防止多轮对话轮询读到旧状态
-        saveSessionMeta(sessionId, Map.of("processing", true, "hasRecommendation", false, "needClarify", false, "options", List.of()));
+        saveSessionMeta(sessionId, Map.of("ownerUserId", userId, "processing", true, "hasRecommendation", false, "needClarify", false, "options", List.of()));
 
         CompletableFuture.runAsync(() -> {
             try {
                 String reply;
                 String recDeptName = null;
                 Map<String, Object> meta = new HashMap<>();
+                meta.put("ownerUserId", userId);
                 meta.put("hasRecommendation", false);
                 meta.put("needClarify", false);
                 meta.put("options", List.of());
@@ -101,8 +130,8 @@ public class TriageAgentServiceImpl implements TriageAgentService {
                             || userText.contains("直接推荐")
                             || explicitDeptMentioned
                             || currentRound >= 6;
-                    String mergedQuery = buildMergedContext(sessionId, userText);
-                    String dialogueContext = buildDialogueTranscript(sessionId, userText);
+                    String mergedQuery = buildMergedContext(userId, sessionId, userText);
+                    String dialogueContext = buildDialogueTranscript(userId, sessionId, userText);
                     List<TriageKnowledgeEngine.ScoredDepartment> ranked = knowledgeEngine.matchDepartments(mergedQuery);
                     List<String> kbSnippets = knowledgeEngine.searchCustomKbSnippets(mergedQuery, 3);
 
@@ -116,8 +145,13 @@ public class TriageAgentServiceImpl implements TriageAgentService {
 
                     boolean hasSymptomWords = !ranked.isEmpty() || containsBodyOrSymptomHint(userText);
                     if (ollamaOpt.isPresent() && "emergency".equals(ollamaOpt.get().action())) {
+                        String alert = String.format("[%s] 终端位置: 门诊1层大厅 ST-01-03 | 用户#%d | 主诉: %s",
+                                LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss")), userId, userText);
+                        redisTemplate.opsForList().leftPush(EMERGENCY_ALERT_LIST, alert);
+                        redisTemplate.opsForList().trim(EMERGENCY_ALERT_LIST, 0, 49);
+                        log.warn("触发院内急诊绿色通道预警(大模型判定): {}", alert);
                         recDeptName = "急诊科";
-                        reply = "检测到您的症状可能存在急危风险，请立即前往【急诊楼 1 楼 · 急诊科】绿色通道就诊，或原地向大厅导医护士求助！";
+                        reply = "检测到您的症状可能存在急危风险，系统已同步通知急诊分诊台，请立即前往【急诊楼 1 楼 · 急诊科】绿色通道就诊，或原地向大厅导医护士求助！";
                     } else if (looksLikeGreeting || (!explicitDeptMentioned && !hasSymptomWords && ollamaOpt.isPresent() && "chat".equals(ollamaOpt.get().action()))) {
                         // 寒暄/日常护理/规则问答不计入病情追问轮次
                         if (currentRound <= 1) {
@@ -240,7 +274,7 @@ public class TriageAgentServiceImpl implements TriageAgentService {
                 log.error("智能导诊处理异常", e);
                 emitter.completeWithError(e);
             }
-        });
+        }, triageChatExecutor);
 
         return emitter;
     }
@@ -289,15 +323,29 @@ public class TriageAgentServiceImpl implements TriageAgentService {
         return prefix + "建议您前往【" + dept.getName() + "】进行挂号（" + dept.getLocation() + "），近期号源已约满，可在预约挂号中查看后续排班。";
     }
 
-    @SuppressWarnings("unchecked")
     @Override
     public Map<String, Object> getSessionRecommendation(String sessionId) {
+        return getSessionRecommendation(null, sessionId);
+    }
+
+    @SuppressWarnings("unchecked")
+    @Override
+    public Map<String, Object> getSessionRecommendation(Long userId, String sessionId) {
         String val = redisTemplate.opsForValue().get(SESSION_META_PREFIX + sessionId);
         if (!StringUtils.hasText(val)) {
             return Map.of("hasRecommendation", false, "needClarify", false, "options", List.of());
         }
         try {
-            return objectMapper.readValue(val, Map.class);
+            Map<String, Object> meta = objectMapper.readValue(val, Map.class);
+            if (userId != null && meta.get("ownerUserId") != null) {
+                long ownerId = ((Number) meta.get("ownerUserId")).longValue();
+                if (ownerId != userId) {
+                    throw new BizException(ErrorCode.FORBIDDEN);
+                }
+            }
+            return meta;
+        } catch (BizException e) {
+            throw e;
         } catch (Exception e) {
             return Map.of("hasRecommendation", false, "needClarify", false, "options", List.of());
         }
@@ -331,10 +379,11 @@ public class TriageAgentServiceImpl implements TriageAgentService {
         knowledgeEngine.refreshCustomKb(content);
     }
 
-    private String buildMergedContext(String sessionId, String currentText) {
+    private String buildMergedContext(Long userId, String sessionId, String currentText) {
         List<ChatMessage> recent = chatMessageMapper.selectList(
                 new LambdaQueryWrapper<ChatMessage>()
                         .eq(ChatMessage::getSessionId, sessionId)
+                        .eq(userId != null, ChatMessage::getUserId, userId)
                         .eq(ChatMessage::getRole, "USER")
                         .orderByAsc(ChatMessage::getId)
                         .last("LIMIT 8")
@@ -348,10 +397,11 @@ public class TriageAgentServiceImpl implements TriageAgentService {
         return history.contains(currentText) ? history : history + " " + currentText;
     }
 
-    private String buildDialogueTranscript(String sessionId, String currentText) {
+    private String buildDialogueTranscript(Long userId, String sessionId, String currentText) {
         List<ChatMessage> recent = chatMessageMapper.selectList(
                 new LambdaQueryWrapper<ChatMessage>()
                         .eq(ChatMessage::getSessionId, sessionId)
+                        .eq(userId != null, ChatMessage::getUserId, userId)
                         .orderByDesc(ChatMessage::getId)
                         .last("LIMIT 10")
         );

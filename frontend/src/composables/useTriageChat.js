@@ -8,7 +8,8 @@ const WELCOME_MSG = '您好！我是医路通智能导诊小助手。请描述�
  * 智能导诊对话与高危急症拦截逻辑
  */
 export function useTriageChat({ user, requireAuth, toast, speak }) {
-  const sessionId = ref('sess-' + Date.now())
+  const newSessionId = () => (typeof crypto !== 'undefined' && crypto.randomUUID ? 'sess-' + crypto.randomUUID() : 'sess-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10))
+  const sessionId = ref(newSessionId())
   const chatInput = ref('')
   const chatLoading = ref(false)
   const triageRec = ref(null)
@@ -18,7 +19,7 @@ export function useTriageChat({ user, requireAuth, toast, speak }) {
   const messages = ref([{ role: 'assistant', content: WELCOME_MSG }])
 
   function resetTriageSession() {
-    sessionId.value = 'sess-' + Date.now()
+    sessionId.value = newSessionId()
     triageRec.value = null
     emergencyAlert.value = ''
     clarifyOptions.value = []

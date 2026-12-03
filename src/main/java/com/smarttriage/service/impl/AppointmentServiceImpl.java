@@ -16,6 +16,7 @@ import com.smarttriage.mapper.PatientMapper;
 import com.smarttriage.mapper.ScheduleMapper;
 import com.smarttriage.service.AppointmentService;
 import com.smarttriage.service.QueueService;
+import com.smarttriage.service.ScheduleService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -36,7 +37,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 挂号核心交易服务：Redis Lua 预扣 + 分布式锁防重 + 原子扣减 + CAS 超时关单。
+ * 挂号核心交易服务：锁外置事务边界 + Redis Lua 预扣与安全回滚 + 原子扣减 + CAS 超时关单。
  */
 @Slf4j
 @Service
@@ -53,6 +54,21 @@ public class AppointmentServiceImpl implements AppointmentService {
             Long.class
     );
 
+    /**
+     * 安全回滚库存：仅当 key 存在、为合法数字且未超过总号源上限时才递增，
+     * 避免对已过期 key 凭空置 1 或对停诊标记 NONE 抛异常。
+     */
+    private static final DefaultRedisScript<Long> LUA_SAFE_INCR_QUOTA = new DefaultRedisScript<>(
+            "local val = redis.call('get', KEYS[1]) " +
+            "if not val or val == 'NONE' then return 0 end " +
+            "local q = tonumber(val) " +
+            "local maxQ = tonumber(ARGV[1]) " +
+            "if not q then return 0 end " +
+            "if maxQ and maxQ > 0 and q >= maxQ then return 0 end " +
+            "return redis.call('incr', KEYS[1])",
+            Long.class
+    );
+
     private static final DefaultRedisScript<Long> LUA_UNLOCK = new DefaultRedisScript<>(
             "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
             Long.class
@@ -63,6 +79,7 @@ public class AppointmentServiceImpl implements AppointmentService {
     private final PatientMapper patientMapper;
     private final AppointmentOrderMapper orderMapper;
     private final QueueService queueService;
+    private final ScheduleService scheduleService;
     private final StringRedisTemplate redisTemplate;
     private final TransactionTemplate transactionTemplate;
 
@@ -88,7 +105,6 @@ public class AppointmentServiceImpl implements AppointmentService {
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public AppointmentOrder createAppointment(Long userId, AppointmentCreateRequest request) {
         Patient patient = patientMapper.selectById(request.getPatientId());
         if (patient == null) {
@@ -104,6 +120,7 @@ public class AppointmentServiceImpl implements AppointmentService {
             throw new BizException(ErrorCode.TOO_MANY_REQUESTS.getCode(), "今日退号或超时次数已达上限（" + dailyCancelLimit + "次），请明日再试");
         }
 
+        // 分布式锁包裹在 DB 事务外层，确保事务完全提交后再释放锁
         String lockKey = "lock:appt:" + request.getPatientId() + ":" + request.getScheduleId();
         String lockVal = UUID.randomUUID().toString();
         Boolean locked = redisTemplate.opsForValue().setIfAbsent(lockKey, lockVal, 10, TimeUnit.SECONDS);
@@ -127,32 +144,37 @@ public class AppointmentServiceImpl implements AppointmentService {
             }
             redisDeducted = true;
 
-            int updated = scheduleMapper.decrementQuota(request.getScheduleId());
-            if (updated <= 0) {
-                throw new BizException(ErrorCode.SCHEDULE_NO_QUOTA);
-            }
+            AppointmentOrder order = transactionTemplate.execute(status -> {
+                int updated = scheduleMapper.decrementQuota(request.getScheduleId());
+                if (updated <= 0) {
+                    throw new BizException(ErrorCode.SCHEDULE_NO_QUOTA);
+                }
 
-            Schedule schedule = scheduleMapper.selectById(request.getScheduleId());
-            Doctor doctor = doctorMapper.selectById(schedule.getDoctorId());
+                Schedule schedule = scheduleMapper.selectById(request.getScheduleId());
+                Doctor doctor = doctorMapper.selectById(schedule.getDoctorId());
 
-            AppointmentOrder order = new AppointmentOrder();
-            order.setOrderNo("ST" + System.currentTimeMillis() + UUID.randomUUID().toString().substring(0, 4).toUpperCase());
-            order.setUserId(userId);
-            order.setPatientId(request.getPatientId());
-            order.setScheduleId(schedule.getId());
-            order.setDeptId(schedule.getDeptId());
-            order.setDoctorId(schedule.getDoctorId());
-            order.setWorkDate(schedule.getWorkDate());
-            order.setTimeSlot(schedule.getTimeSlot());
-            order.setFee(doctor.getFee());
-            order.setStatus(OrderStatus.PENDING_PAY.getCode());
-            order.setExpireTime(LocalDateTime.now().plusMinutes(payTimeoutMinutes));
-            order.setCreatedAt(LocalDateTime.now());
-            orderMapper.insert(order);
+                AppointmentOrder newOrder = new AppointmentOrder();
+                newOrder.setOrderNo("ST" + System.currentTimeMillis() + UUID.randomUUID().toString().substring(0, 4).toUpperCase());
+                newOrder.setUserId(userId);
+                newOrder.setPatientId(request.getPatientId());
+                newOrder.setScheduleId(schedule.getId());
+                newOrder.setDeptId(schedule.getDeptId());
+                newOrder.setDoctorId(schedule.getDoctorId());
+                newOrder.setWorkDate(schedule.getWorkDate());
+                newOrder.setTimeSlot(schedule.getTimeSlot());
+                newOrder.setFee(doctor.getFee());
+                newOrder.setStatus(OrderStatus.PENDING_PAY.getCode());
+                newOrder.setExpireTime(LocalDateTime.now().plusMinutes(payTimeoutMinutes));
+                newOrder.setCreatedAt(LocalDateTime.now());
+                orderMapper.insert(newOrder);
+                return newOrder;
+            });
+
+            scheduleService.evictScheduleCache();
             return order;
         } catch (RuntimeException ex) {
             if (redisDeducted) {
-                redisTemplate.opsForValue().increment(quotaKey);
+                safeRollbackRedisQuota(request.getScheduleId());
             }
             throw ex;
         } finally {
@@ -227,7 +249,6 @@ public class AppointmentServiceImpl implements AppointmentService {
     }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public AppointmentOrder cancelOrder(Long userId, String orderNo) {
         AppointmentOrder order = orderMapper.selectOne(
                 new LambdaQueryWrapper<AppointmentOrder>()
@@ -253,14 +274,23 @@ public class AppointmentServiceImpl implements AppointmentService {
             }
         }
 
-        int updated = orderMapper.update(null, new LambdaUpdateWrapper<AppointmentOrder>()
-                .eq(AppointmentOrder::getId, order.getId())
-                .in(AppointmentOrder::getStatus, OrderStatus.PENDING_PAY.getCode(), OrderStatus.PAID.getCode())
-                .set(AppointmentOrder::getStatus, OrderStatus.CANCELLED.getCode()));
-        if (updated > 0) {
-            scheduleMapper.incrementQuota(order.getScheduleId());
-            redisTemplate.opsForValue().increment("schedule:quota:" + order.getScheduleId());
+        // 显式提交 DB 事务后再同步回滚 Redis 库存、记录退号风控并失效列表缓存
+        Boolean cancelled = transactionTemplate.execute(status -> {
+            int updated = orderMapper.update(null, new LambdaUpdateWrapper<AppointmentOrder>()
+                    .eq(AppointmentOrder::getId, order.getId())
+                    .in(AppointmentOrder::getStatus, OrderStatus.PENDING_PAY.getCode(), OrderStatus.PAID.getCode())
+                    .set(AppointmentOrder::getStatus, OrderStatus.CANCELLED.getCode()));
+            if (updated > 0) {
+                scheduleMapper.incrementQuota(order.getScheduleId());
+                return true;
+            }
+            return false;
+        });
+
+        if (Boolean.TRUE.equals(cancelled)) {
+            safeRollbackRedisQuota(order.getScheduleId());
             recordCancelRisk(userId);
+            scheduleService.evictScheduleCache();
         }
         return orderMapper.selectById(order.getId());
     }
@@ -287,7 +317,7 @@ public class AppointmentServiceImpl implements AppointmentService {
                     return false;
                 });
                 if (Boolean.TRUE.equals(success)) {
-                    redisTemplate.opsForValue().increment("schedule:quota:" + order.getScheduleId());
+                    safeRollbackRedisQuota(order.getScheduleId());
                     recordCancelRisk(order.getUserId());
                     closed++;
                 }
@@ -295,7 +325,23 @@ public class AppointmentServiceImpl implements AppointmentService {
                 log.error("超时关单处理失败: orderId={}, orderNo={}", order.getId(), order.getOrderNo(), ex);
             }
         }
+        if (closed > 0) {
+            scheduleService.evictScheduleCache();
+        }
         return closed;
+    }
+
+    private void safeRollbackRedisQuota(Long scheduleId) {
+        Schedule schedule = scheduleMapper.selectById(scheduleId);
+        if (schedule == null || schedule.getStatus() == null || schedule.getStatus() != 1) {
+            return;
+        }
+        int totalQuota = schedule.getTotalQuota() == null ? 0 : schedule.getTotalQuota();
+        redisTemplate.execute(
+                LUA_SAFE_INCR_QUOTA,
+                Collections.singletonList("schedule:quota:" + scheduleId),
+                String.valueOf(totalQuota)
+        );
     }
 
     private String cancelRiskKey(Long userId) {

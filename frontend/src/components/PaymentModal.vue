@@ -21,7 +21,14 @@ watch(
     clearInterval(timer)
     if (val) {
       payMethod.value = 'medicare'
-      remainSeconds.value = 900
+      if (val.expireTime) {
+        const expireMs = new Date(val.expireTime).getTime()
+        remainSeconds.value = Number.isNaN(expireMs)
+          ? 900
+          : Math.max(0, Math.floor((expireMs - Date.now()) / 1000))
+      } else {
+        remainSeconds.value = 900
+      }
       timer = setInterval(() => {
         if (remainSeconds.value > 0) remainSeconds.value -= 1
       }, 1000)

@@ -34,7 +34,17 @@ async function request(url, options = {}) {
   }
 
   const res = await fetch(url, { ...options, headers })
+  if (res.status === 401) {
+    clearAuth()
+    window.dispatchEvent(new CustomEvent('smart-triage:unauthorized'))
+    throw new Error('登录状态已过期，请重新登录')
+  }
   const json = await res.json()
+  if (json.code === 401) {
+    clearAuth()
+    window.dispatchEvent(new CustomEvent('smart-triage:unauthorized'))
+    throw new Error(json.message || '登录状态已过期，请重新登录')
+  }
   if (json.code !== 200) {
     throw new Error(json.message || '请求失败')
   }
@@ -133,7 +143,22 @@ export const api = {
       body: JSON.stringify({ sessionId, message })
     })
     if (!res.ok || !res.body) {
-      throw new Error('请先登录后再使用 AI 导诊')
+      if (res.status === 401) {
+        clearAuth()
+        window.dispatchEvent(new CustomEvent('smart-triage:unauthorized'))
+        throw new Error('登录状态已过期，请重新登录后使用 AI 导诊')
+      }
+      if (res.status === 429) {
+        throw new Error('提问过于频繁，请稍后再试')
+      }
+      let errMsg = `AI 导诊服务暂不可用（HTTP ${res.status}）`
+      try {
+        const errJson = await res.json()
+        if (errJson?.message) errMsg = errJson.message
+      } catch {
+        // ignore non-JSON error body
+      }
+      throw new Error(errMsg)
     }
 
     const reader = res.body.getReader()

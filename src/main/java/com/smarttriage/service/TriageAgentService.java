@@ -8,6 +8,7 @@ import java.util.Map;
 public interface TriageAgentService {
     SseEmitter chat(Long userId, TriageChatRequest request);
     Map<String, Object> getSessionRecommendation(String sessionId);
+    Map<String, Object> getSessionRecommendation(Long userId, String sessionId);
     String explainMedicalRecord(Long userId, Long orderId);
     void refreshKnowledgeBaseAsync(String content);
 }

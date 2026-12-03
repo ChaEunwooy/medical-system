@@ -33,11 +33,6 @@ mybatis-plus:
     db-config:
       id-type: auto
 
-knife4j:
-  enable: true
-  setting:
-    language: zh_cn
-
 smart-triage:
   jwt:
     secret: ${JWT_SECRET:SmartTriageSecretKeyForJwtTokenGenerationMustBeLongEnough2026}

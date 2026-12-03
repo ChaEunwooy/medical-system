@@ -14,4 +14,5 @@ public interface ScheduleService {
     void stopSchedule(Long scheduleId);
     void warmupScheduleQuota(Long scheduleId);
     int reconcileActiveScheduleQuotas();
+    void evictScheduleCache();
 }

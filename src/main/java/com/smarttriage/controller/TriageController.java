@@ -33,7 +33,7 @@ public class TriageController {
     @Operation(summary = "查询当前导诊会话推荐科室（供直达挂号）")
     @GetMapping("/session/{sessionId}/recommend")
     public Result<Map<String, Object>> recommend(@PathVariable String sessionId) {
-        return Result.ok(triageAgentService.getSessionRecommendation(sessionId));
+        return Result.ok(triageAgentService.getSessionRecommendation(UserContext.getUserId(), sessionId));
     }
 
     @Operation(summary = "AI 大白话解读电子病历医嘱")

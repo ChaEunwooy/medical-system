@@ -260,6 +260,12 @@ async function handleLogin(preset, presetPwd) {
   }
 }
 
+function onUnauthorizedEvent() {
+  user.value = null
+  showLoginModal.value = true
+  toast('登录已过期，请重新登录')
+}
+
 function handleLogout(isTimeout = false) {
   clearAuth()
   user.value = null
@@ -609,6 +615,7 @@ onMounted(async () => {
   updateClock()
   clockTimer = setInterval(updateClock, 1000)
   startAccessibilityGuards()
+  window.addEventListener('smart-triage:unauthorized', onUnauthorizedEvent)
   queuePollTimer = setInterval(() => {
     if (user.value && mainTab.value === 'register' && subView.value === 'queue') {
       activeQueueOrders.value.forEach((o) => {
@@ -621,6 +628,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('smart-triage:unauthorized', onUnauthorizedEvent)
   clearInterval(clockTimer)
   clearInterval(queuePollTimer)
 })

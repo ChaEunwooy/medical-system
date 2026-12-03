@@ -19,6 +19,8 @@ import com.smarttriage.mapper.ScheduleMapper;
 import com.smarttriage.service.ScheduleService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.core.Cursor;
+import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
@@ -26,9 +28,9 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -216,23 +218,51 @@ public class ScheduleServiceImpl implements ScheduleService {
         );
         int fixed = 0;
         for (Schedule s : active) {
-            String key = "schedule:quota:" + s.getId();
-            String redisVal = redisTemplate.opsForValue().get(key);
-            if (redisVal != null && !"NONE".equals(redisVal)) {
-                String dbVal = String.valueOf(s.getAvailableQuota());
-                if (!dbVal.equals(redisVal)) {
-                    redisTemplate.opsForValue().set(key, dbVal, 7L * 86400 + ThreadLocalRandom.current().nextLong(3600), TimeUnit.SECONDS);
-                    fixed++;
+            String lockKey = "lock:warmup:" + s.getId();
+            String lockVal = UUID.randomUUID().toString();
+            Boolean locked = redisTemplate.opsForValue().setIfAbsent(lockKey, lockVal, 5, TimeUnit.SECONDS);
+            if (!Boolean.TRUE.equals(locked)) {
+                continue;
+            }
+            try {
+                // 加锁后重查最新 DB 状态，降低与并发抢号互相覆盖的风险
+                Schedule latest = scheduleMapper.selectById(s.getId());
+                if (latest == null || latest.getStatus() == null || latest.getStatus() != 1) {
+                    continue;
                 }
+                String key = "schedule:quota:" + latest.getId();
+                String redisVal = redisTemplate.opsForValue().get(key);
+                if (redisVal != null && !"NONE".equals(redisVal)) {
+                    String dbVal = String.valueOf(latest.getAvailableQuota());
+                    if (!dbVal.equals(redisVal)) {
+                        redisTemplate.opsForValue().set(key, dbVal, 7L * 86400 + ThreadLocalRandom.current().nextLong(3600), TimeUnit.SECONDS);
+                        fixed++;
+                    }
+                }
+            } finally {
+                redisTemplate.execute(LUA_UNLOCK, Collections.singletonList(lockKey), lockVal);
             }
         }
         return fixed;
     }
 
-    private void evictScheduleCache() {
-        Set<String> keys = redisTemplate.keys(SCHED_CACHE_PREFIX + "*");
-        if (keys != null && !keys.isEmpty()) {
-            redisTemplate.delete(keys);
+    @Override
+    public void evictScheduleCache() {
+        List<String> keysToDelete = new ArrayList<>();
+        ScanOptions options = ScanOptions.scanOptions().match(SCHED_CACHE_PREFIX + "*").count(200).build();
+        try (Cursor<String> cursor = redisTemplate.scan(options)) {
+            while (cursor.hasNext()) {
+                keysToDelete.add(cursor.next());
+                if (keysToDelete.size() >= 200) {
+                    redisTemplate.delete(keysToDelete);
+                    keysToDelete.clear();
+                }
+            }
+            if (!keysToDelete.isEmpty()) {
+                redisTemplate.delete(keysToDelete);
+            }
+        } catch (Exception e) {
+            log.warn("SCAN 清理排班缓存异常: {}", e.getMessage());
         }
     }
 }
