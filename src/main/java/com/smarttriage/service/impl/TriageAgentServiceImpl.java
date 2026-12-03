@@ -99,6 +99,7 @@ public class TriageAgentServiceImpl implements TriageAgentService {
             try {
                 String reply;
                 String recDeptName = null;
+                boolean alreadyStreamed = false;
                 Map<String, Object> meta = new HashMap<>();
                 meta.put("ownerUserId", userId);
                 meta.put("hasRecommendation", false);
@@ -137,10 +138,20 @@ public class TriageAgentServiceImpl implements TriageAgentService {
 
                     boolean looksLikeGreeting = isGreetingOnly(userText);
                     var ollamaOpt = localOllamaClient.analyzeTriage(
-                            userId, userText, dialogueContext, currentRound, forceFinalize, allDepartments, ranked, kbSnippets);
+                            userId, userText, dialogueContext, currentRound, forceFinalize, allDepartments, ranked, kbSnippets,
+                            chunk -> {
+                                try {
+                                    emitter.send(chunk);
+                                } catch (Exception sendEx) {
+                                    log.debug("SSE 实时推送分片失败: {}", sendEx.getMessage());
+                                }
+                            });
 
-                    if (ollamaOpt.isPresent() && StringUtils.hasText(ollamaOpt.get().usedTool())) {
-                        meta.put("usedTool", ollamaOpt.get().usedTool());
+                    if (ollamaOpt.isPresent()) {
+                        alreadyStreamed = ollamaOpt.get().alreadyStreamed();
+                        if (StringUtils.hasText(ollamaOpt.get().usedTool())) {
+                            meta.put("usedTool", ollamaOpt.get().usedTool());
+                        }
                     }
 
                     boolean hasSymptomWords = !ranked.isEmpty() || containsBodyOrSymptomHint(userText);
@@ -260,7 +271,14 @@ public class TriageAgentServiceImpl implements TriageAgentService {
                                 if (requestedDept != null && !requestedDept.getId().equals(dept.getId())) {
                                     mismatchAdvice = "如果您确定挂【" + requestedDept.getName() + "】我也可以帮您查号；不过听您的症状，通常更建议去【" + dept.getName() + "】看看。";
                                 }
-                                reply = buildDepartmentReply(dept, !schedules.isEmpty(), mismatchAdvice);
+                                String guidance = buildDepartmentReply(dept, !schedules.isEmpty(), mismatchAdvice);
+                                if (alreadyStreamed && ollamaOpt.isPresent() && StringUtils.hasText(ollamaOpt.get().reply())) {
+                                    String suffix = "\n" + guidance;
+                                    emitter.send(suffix);
+                                    reply = ollamaOpt.get().reply() + suffix;
+                                } else {
+                                    reply = guidance;
+                                }
                             }
                         }
                     }
@@ -268,7 +286,9 @@ public class TriageAgentServiceImpl implements TriageAgentService {
 
                 saveSessionMeta(sessionId, meta);
                 saveMessage(sessionId, userId, "ASSISTANT", reply, recDeptName);
-                streamText(emitter, reply);
+                if (!alreadyStreamed) {
+                    streamText(emitter, reply);
+                }
                 emitter.complete();
             } catch (Exception e) {
                 log.error("智能导诊处理异常", e);

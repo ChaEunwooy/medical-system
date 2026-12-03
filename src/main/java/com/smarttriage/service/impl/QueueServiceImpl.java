@@ -24,7 +24,11 @@ public class QueueServiceImpl implements QueueService {
 
     @Override
     public Integer assignQueueNo(Long scheduleId) {
-        Long seq = redisTemplate.opsForValue().increment("queue:seq:" + scheduleId);
+        String key = "queue:seq:" + scheduleId;
+        Long seq = redisTemplate.opsForValue().increment(key);
+        if (seq != null && seq == 1L) {
+            redisTemplate.expire(key, 7, TimeUnit.DAYS);
+        }
         return seq == null ? 1 : seq.intValue();
     }
 
@@ -34,13 +38,18 @@ public class QueueServiceImpl implements QueueService {
         int calling = val == null ? 0 : Integer.parseInt(val);
         int ahead = (myQueueNo != null && myQueueNo > calling) ? (myQueueNo - calling) : 0;
         boolean checkedIn = false;
+        boolean requeued = false;
         if (StringUtils.hasText(orderNo)) {
             checkedIn = Boolean.TRUE.equals(redisTemplate.opsForSet().isMember("queue:checked_in:" + scheduleId, orderNo));
+            requeued = Boolean.TRUE.equals(redisTemplate.opsForSet().isMember("queue:requeued_set:" + scheduleId, orderNo));
         }
-        boolean missed = myQueueNo != null && (
+        boolean missed = !requeued && myQueueNo != null && (
                 Boolean.TRUE.equals(redisTemplate.opsForSet().isMember("queue:missed:" + scheduleId, String.valueOf(myQueueNo)))
                         || myQueueNo < calling
         );
+        if (requeued && ahead == 0) {
+            ahead = 1;
+        }
         return new QueueProgressVO(scheduleId, calling, myQueueNo, ahead, checkedIn, missed);
     }
 
@@ -63,14 +72,17 @@ public class QueueServiceImpl implements QueueService {
         redisTemplate.opsForList().rightPush(requeueKey, orderNo);
         redisTemplate.expire(requeueKey, 7, TimeUnit.DAYS);
 
+        String requeuedSetKey = "queue:requeued_set:" + order.getScheduleId();
+        redisTemplate.opsForSet().add(requeuedSetKey, orderNo);
+        redisTemplate.expire(requeuedSetKey, 7, TimeUnit.DAYS);
+
         String checkInKey = "queue:checked_in:" + order.getScheduleId();
         redisTemplate.opsForSet().add(checkInKey, orderNo);
         redisTemplate.expire(checkInKey, 7, TimeUnit.DAYS);
 
-        return new QueueProgressVO(order.getScheduleId(),
-                Integer.parseInt(redisTemplate.opsForValue().get("queue:calling:" + order.getScheduleId()) == null
-                        ? "0" : redisTemplate.opsForValue().get("queue:calling:" + order.getScheduleId())),
-                order.getQueueNo(), 1, true, false);
+        String callingVal = redisTemplate.opsForValue().get("queue:calling:" + order.getScheduleId());
+        int calling = callingVal == null ? 0 : Integer.parseInt(callingVal);
+        return new QueueProgressVO(order.getScheduleId(), calling, order.getQueueNo(), 1, true, false);
     }
 
     @Override
@@ -82,7 +94,11 @@ public class QueueServiceImpl implements QueueService {
 
     @Override
     public Integer advanceQueue(Long scheduleId) {
-        Long calling = redisTemplate.opsForValue().increment("queue:calling:" + scheduleId);
+        String key = "queue:calling:" + scheduleId;
+        Long calling = redisTemplate.opsForValue().increment(key);
+        if (calling != null && calling == 1L) {
+            redisTemplate.expire(key, 7, TimeUnit.DAYS);
+        }
         return calling == null ? 1 : calling.intValue();
     }
 
