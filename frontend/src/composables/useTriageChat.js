@@ -41,7 +41,7 @@ export function useTriageChat({ user, requireAuth, toast, speak }) {
       return
     }
     if (HIGH_RISK_REGEX.test(text)) {
-      emergencyAlert.value = '检测到急危重症描述，请立即前往本院 1 楼急诊绿色通道或拨打 120，切勿在普通门诊排队延误救治！'
+      emergencyAlert.value = '检测到急危重症描述，请立即前往【急诊楼 1 楼 · 急诊科】绿色通道就诊，或原地向大厅导医护士求助，切勿在普通门诊排队延误救治！'
       speak('注意，检测到高危急症症状，请立即前往急诊绿色通道或联系导医台！')
     }
     messages.value.push({ role: 'user', content: text })
@@ -60,7 +60,16 @@ export function useTriageChat({ user, requireAuth, toast, speak }) {
       triageRec.value = rec?.hasRecommendation ? rec : null
       clarifyOptions.value = rec?.needClarify ? (rec.options || []) : []
     } catch (e) {
-      assistantMsg.content = e.message || '导诊请求失败'
+      try {
+        const rec = await api.getTriageRecommend(sessionId.value)
+        triageRec.value = rec?.hasRecommendation ? rec : null
+        clarifyOptions.value = rec?.needClarify ? (rec.options || []) : []
+      } catch {
+        // 忽略兜底状态拉取失败，保留原错误提示
+      }
+      if (!assistantMsg.content) {
+        assistantMsg.content = e.message || '导诊请求失败'
+      }
     } finally {
       chatLoading.value = false
     }

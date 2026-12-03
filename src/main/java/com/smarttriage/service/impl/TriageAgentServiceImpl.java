@@ -30,6 +30,7 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.UUID;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -87,8 +88,10 @@ public class TriageAgentServiceImpl implements TriageAgentService {
 
     @Override
     public SseEmitter chat(Long userId, TriageChatRequest request) {
-        SseEmitter emitter = new SseEmitter(60_000L);
-        String sessionId = request.getSessionId();
+        SseEmitter emitter = new SseEmitter(120_000L);
+        String sessionId = StringUtils.hasText(request.getSessionId())
+                ? request.getSessionId().trim()
+                : "sess-" + UUID.randomUUID();
         String userText = request.getMessage().trim();
 
         saveMessage(sessionId, userId, "USER", userText, null);
