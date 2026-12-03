@@ -1,0 +1,66 @@
+server:
+  port: 8080
+
+spring:
+  config:
+    import: optional:classpath:application-local.yml
+  application:
+    name: smart-triage
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3306}/smart_triage?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASSWORD:123456}
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      database: 0
+  ai:
+    openai:
+      base-url: ${AI_BASE_URL:https://api.deepseek.com}
+      api-key: ${AI_API_KEY:sk-placeholder}
+      chat:
+        options:
+          model: ${AI_MODEL:deepseek-chat}
+          temperature: 0.3
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    db-config:
+      id-type: auto
+
+knife4j:
+  enable: true
+  setting:
+    language: zh_cn
+
+smart-triage:
+  jwt:
+    secret: ${JWT_SECRET:SmartTriageSecretKeyForJwtTokenGenerationMustBeLongEnough2026}
+    expire-seconds: 86400
+  order:
+    pay-timeout-minutes: 15
+    daily-cancel-limit: 3
+    am-cancel-cutoff: "08:30"
+    pm-cancel-cutoff: "14:00"
+  security:
+    id-card-key: ${ID_CARD_KEY:SmartTriageIdKey2026}
+  thread-pool:
+    core-size: 4
+    max-size: 8
+    queue-capacity: 200
+  ollama:
+    enabled: ${OLLAMA_ENABLED:true}
+    base-url: ${OLLAMA_BASE_URL:http://127.0.0.1:11434}
+    model: ${OLLAMA_MODEL:qwen3-triage:1.7b}
+    timeout-seconds: 12
+  cloud-ai:
+    enabled: ${CLOUD_AI_ENABLED:true}
+    base-url: ${CLOUD_AI_BASE_URL:https://open.bigmodel.cn/api/paas/v4}
+    api-key: ${CLOUD_AI_API_KEY:}
+    model: ${CLOUD_AI_MODEL:glm-4-flash}
+    timeout-seconds: 15

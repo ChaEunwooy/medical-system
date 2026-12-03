@@ -1,0 +1,19 @@
+# 复制本文件为 application-local.yml 并填入你自己的配置（该文件名已在 .gitignore 中忽略，不会上传到 GitHub）
+spring:
+  datasource:
+    password: 123456
+  ai:
+    openai:
+      # 支持任意 OpenAI 兼容接口（如智谱 GLM、DeepSeek 等）
+      base-url: https://api.deepseek.com
+      api-key: sk-请替换为你的真实API_Key
+      chat:
+        options:
+          model: deepseek-chat
+
+# 可选：建议生产部署时替换为随机强密钥
+smart-triage:
+  jwt:
+    secret: PleaseReplaceWithASecureRandomJwtSecretKeyOver32Chars2026
+  security:
+    id-card-key: ReplaceIdCardKey26
